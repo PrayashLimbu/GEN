@@ -1,0 +1,171 @@
+"""
+A Document Query Tool
+
+This script allows you to have a conversation with your documents.
+It uses a local language model and a vector index to find relevant passages
+from a library of PDFs and generate answers to your questions.
+
+To use it, first, run the 'create_index.py' script to build a document library
+from a folder of PDFs. Then, run this script and enter the name of the library
+you wish to query.
+"""
+
+import torch
+import time
+import os
+import json
+import re
+import faiss
+import numpy as np
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from sentence_transformers import SentenceTransformer
+
+# --- Configuration ---
+# Path to your locally stored large language model
+LOCAL_LLM_PATH = "path/to/your/local/llm"
+# The embedding model for document retrieval. 'all-MiniLM-L6-v2' is a good default.
+RETRIEVAL_ENCODER_NAME = 'all-MiniLM-L6-v2'
+
+
+def load_conversation_history(filepath: str) -> dict:
+    """Loads a previous Q&A session from a JSON file."""
+    if os.path.exists(filepath):
+        with open(filepath, 'r') as f:
+            try:
+                return json.load(f)
+            except json.JSONDecodeError:
+                return {}
+    return {}
+
+
+def save_conversation_history(history: dict, filepath: str):
+    """Saves the current Q&A session to a JSON file."""
+    with open(filepath, 'w') as f:
+        json.dump(history, f, indent=4)
+
+
+def start_chat_session(processor, tokenizer, retriever, doc_library):
+    """Handles the main interactive loop for asking questions."""
+    history = load_conversation_history(doc_library['history_path'])
+    print("\n----------------------------------------------------")
+    print("Ready! What would you like to ask? (Type 'exit' to quit)")
+    
+    while True:
+        user_query = input("\n> ")
+        if user_query.lower() in ["exit", "quit"]:
+            print("Closing session. Goodbye!")
+            break
+
+        cleaned_query = user_query.strip()
+        if cleaned_query in history:
+            print("\n[From History] -> " + history[cleaned_query])
+            continue
+
+        final_prompt = cleaned_query
+        
+        if doc_library['retrieval_active']:
+            print("\nSearching the library for relevant passages...")
+            query_vector = retriever.encode([cleaned_query], convert_to_numpy=True).astype('float32')
+            
+            k = 3  # Retrieve the top 3 most relevant chunks
+            distances, indices = doc_library['vector_store'].search(query_vector, k)
+            
+            found_excerpts = [doc_library['collection'][i] for i in indices[0]]
+            
+            sources = sorted(list(set([excerpt['source'] for excerpt in found_excerpts])))
+            print(f"Found references in: {', '.join(sources)}")
+
+            reference_material = ""
+            for excerpt in found_excerpts:
+                reference_material += f"---\nSource: {excerpt['source']}\nContent: {excerpt['content']}\n---\n"
+            
+            final_prompt = f"""
+            Here is some reference material:
+            {reference_material}
+            Using only the reference material above, please provide a concise answer to the following question.
+
+            Question: {cleaned_query}
+            Answer:
+            """
+
+        print("Thinking...")
+        start_time = time.time()
+        
+        inputs = tokenizer(final_prompt, return_tensors="pt").to(processor.device)
+        outputs = processor.generate(**inputs, max_new_tokens=512, temperature=0.7, do_sample=True)
+        
+        response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        
+        # Clean up the response by removing the initial prompt if it's echoed
+        if final_prompt in response:
+            response = response.replace(final_prompt, "").strip()
+
+        end_time = time.time()
+        
+        print(f"\n[Answer] -> {response}")
+        print(f"(Time taken: {end_time - start_time:.2f} seconds)")
+        
+        history[cleaned_query] = response
+        save_conversation_history(history, doc_library['history_path'])
+
+
+def main():
+    """
+    Initializes all models and sets up the environment for the chat session.
+    """
+    if not os.path.isdir(LOCAL_LLM_PATH):
+        print(f"Error: Language model directory not found at '{LOCAL_LLM_PATH}'")
+        return
+
+    # --- 1. Initialize the Main Language Processor ---
+    print("Waking up the language model... (this may take a moment)")
+    quant_config = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_use_double_quant=True, bnb_4bit_quant_type="nf4"
+    )
+    tokenizer = AutoTokenizer.from_pretrained(LOCAL_LLM_PATH)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    
+    language_processor = AutoModelForCausalLM.from_pretrained(
+        LOCAL_LLM_PATH, device_map="auto", quantization_config=quant_config
+    )
+    print("Language model is ready.")
+
+    # --- 2. Initialize the Document Retriever ---
+    print(f"Initializing the document retriever ('{RETRIEVAL_ENCODER_NAME}')...")
+    retrieval_encoder = SentenceTransformer(RETRIEVAL_ENCODER_NAME, device='cuda' if torch.cuda.is_available() else 'cpu')
+    print("Retriever is ready.")
+
+    # --- 3. Load the Document Library ---
+    library_name = input("\nWhich document library would you like to open? ")
+    
+    history_path = f"{library_name}_conversation_log.json"
+    vector_index_path = f"{library_name}_faiss.bin"
+    doc_store_path = f"{library_name}_docs.json"
+    
+    doc_library = {
+        'history_path': history_path,
+        'retrieval_active': False,
+        'vector_store': None,
+        'collection': []
+    }
+
+    if os.path.exists(vector_index_path) and os.path.exists(doc_store_path):
+        try:
+            print(f"Loading '{library_name}' from disk...")
+            doc_library['vector_store'] = faiss.read_index(vector_index_path)
+            with open(doc_store_path, 'r') as f:
+                doc_library['collection'] = json.load(f)
+            doc_library['retrieval_active'] = True
+            print(f"✅ Success! Document retrieval is active for this library.")
+        except Exception as e:
+            print(f"⚠️ Could not load the document library: {e}. Starting a standard chat session.")
+    else:
+        print("FYI: No document library found for that name. Starting a standard chat session.")
+
+    start_chat_session(language_processor, tokenizer, retrieval_encoder, doc_library)
+
+
+if __name__ == "__main__":
+    main()

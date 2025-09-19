@@ -1,0 +1,8 @@
+torch
+transformers
+bitsandbytes
+accelerate
+sentence-transformers
+faiss-cpu
+PyMuPDF
+langchain
